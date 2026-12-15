@@ -2,10 +2,14 @@
 use super::{
     codegen,
     graph::{Graph, Start},
+    lift::HostImage,
     switch::Session,
     vm::{Profile, Tokens},
 };
-use crate::{common::io::put_u32_at, unpack::extract::Recovered};
+use crate::{
+    common::{io::put_u32_at, pe::Pe},
+    unpack::extract::Recovered,
+};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -17,7 +21,7 @@ pub(crate) struct Native {
 
 pub(crate) fn append(
     loader: &[u8],
-    header: &[u8],
+    pe: &Pe<'_>,
     entry: u32,
     host_end: u32,
     image_base: u32,
@@ -39,7 +43,7 @@ pub(crate) fn append(
         .context("native payload RVA overflow")?;
     let program = compile(
         loader,
-        Some(header),
+        Some(Arc::new(HostImage::from_pe(pe)?)),
         profile,
         &roots,
         entry,
@@ -63,7 +67,7 @@ pub(crate) fn append(
 
 pub(super) fn compile(
     loader: &[u8],
-    header: Option<&[u8]>,
+    host: Option<Arc<HostImage>>,
     profile: Arc<Profile>,
     roots: &[u32],
     entry: u32,
@@ -93,9 +97,7 @@ pub(super) fn compile(
         let mut session =
             Session::from_start(loader, profile.clone(), start, entry, budget.clone())
                 .with_context(|| format!("initialize VM analysis for {start:?}"))?;
-        if let Some(header) = header {
-            session.fixed_host_header(header)?;
-        }
+        session.initial.host = host.clone();
         let mut graph = Graph::recover_session(session, start)
             .with_context(|| format!("devirtualize {start:?}"))?;
         super::optimize::run(&mut graph)

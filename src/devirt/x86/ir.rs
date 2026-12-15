@@ -36,12 +36,14 @@ impl Expressions {
         self.private_ranges.push((start, size));
     }
 
-    fn private_offset(&mut self, value: u32) -> Id {
-        if self
-            .private_ranges
+    pub fn private_address(&self, value: u32) -> bool {
+        self.private_ranges
             .iter()
             .any(|&(start, size)| value.wrapping_sub(start) < size)
-        {
+    }
+
+    fn private_offset(&mut self, value: u32) -> Id {
+        if self.private_address(value) {
             self.intern(Expr::PrivateAddress(value))
         } else {
             self.constant(value)

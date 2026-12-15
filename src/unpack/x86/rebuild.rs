@@ -299,7 +299,7 @@ pub fn rebuild(pe: &Pe<'_>, config: &Configuration, recovered: &[Recovered]) -> 
     let (entry_patches, native_relocations) = if native_entry {
         let native = native::append(
             loader,
-            take(pe.data, 0, pe.headers_size as usize)?,
+            pe,
             entry_rva,
             host_end,
             pe.image_base.try_into()?,

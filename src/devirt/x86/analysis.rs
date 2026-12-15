@@ -1,20 +1,18 @@
 //! VM inspection without section-key search or configuration ABI tables.
 use super::{
     graph::Start,
+    lift::HostImage,
     native,
     vm::{Profile, Tokens},
 };
-use crate::common::{
-    io::{take, u16_at},
-    pe::Pe,
-};
+use crate::common::{io::u16_at, pe::Pe};
 use crate::devirt::{Architecture, NativeCode};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
 pub struct Analysis {
     loader: Vec<u8>,
-    header: Option<Vec<u8>>,
+    host: Option<Arc<HostImage>>,
     profile: Arc<Profile>,
     output_rva: u32,
 }
@@ -23,7 +21,7 @@ impl std::fmt::Debug for Analysis {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Analysis")
             .field("loader_len", &self.loader.len())
-            .field("has_header", &self.header.is_some())
+            .field("has_host", &self.host.is_some())
             .field("output_rva", &self.output_rva)
             .finish_non_exhaustive()
     }
@@ -70,10 +68,10 @@ impl Analysis {
         );
         Ok(Self {
             loader,
-            header: if runtime {
+            host: if runtime {
                 None
             } else {
-                Some(take(bytes, 0, pe.headers_size as usize)?.to_vec())
+                Some(Arc::new(HostImage::from_pe(&pe)?))
             },
             profile: Arc::new(profile),
             output_rva,
@@ -95,7 +93,7 @@ impl Analysis {
         );
         let program = native::compile(
             &self.loader,
-            self.header.as_deref(),
+            self.host.clone(),
             self.profile.clone(),
             &[rva],
             rva,

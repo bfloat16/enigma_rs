@@ -6,7 +6,6 @@ use super::{
     lift::StateExpressions,
     vm::Profile,
 };
-use crate::common::io::u32_at;
 use anyhow::{Context, Result, bail, ensure};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
@@ -91,44 +90,6 @@ impl Session {
             .initial
             .write(&mut session.expressions, session.stack, 4, target);
         session
-    }
-    pub fn fixed_host_header(&mut self, header: &[u8]) -> Result<()> {
-        if header.is_empty() {
-            return Ok(());
-        }
-        let nt = u32_at(header, 0x3c)?;
-        let optional = nt + 24;
-        let mut bytes = HashMap::default();
-        // These fields survive PE reconstruction and are mapped read-only.
-        // Do not specialize section counts, OEP, SizeOfImage or the new IAT.
-        for (offset, length) in [
-            (0, 2),
-            (0x3c, 4),
-            (nt, 4),
-            (nt + 4, 2),
-            (optional, 2),
-            (optional + 92, 4),
-            (optional + 96 + 14 * 8, 8),
-        ] {
-            if offset == optional + 96 + 14 * 8
-                && header
-                    .get(offset as usize..(offset + length) as usize)
-                    .is_none_or(|data| data.iter().any(|&byte| byte != 0))
-            {
-                continue;
-            }
-            for index in 0..length {
-                bytes.insert(
-                    offset + index,
-                    *header
-                        .get((offset + index) as usize)
-                        .context("fixed PE header field is outside headers")?,
-                );
-            }
-        }
-        self.initial.image_base = self.base;
-        self.initial.fixed_header = std::sync::Arc::new(bytes);
-        Ok(())
     }
     #[cfg(test)]
     #[allow(clippy::unwrap_used)]

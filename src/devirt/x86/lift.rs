@@ -4,10 +4,96 @@ use super::{
     cpu::{self as x86, Image, State, Value},
     ir::{Expr, Expressions, Id},
 };
+use crate::common::{io::take, pe::Pe};
 use anyhow::{Context, Result, bail};
 use iced_x86::{Instruction, Mnemonic as M, OpKind, Register as R};
 use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
+
+/// Immutable host mapping and header facts that survive PE reconstruction.
+pub(crate) struct HostImage {
+    base: u32,
+    ranges: Vec<(u32, u32)>,
+    fixed_header: HashMap<u32, u8>,
+}
+
+impl HostImage {
+    pub fn from_pe(pe: &Pe<'_>) -> Result<Self> {
+        let mut sections = pe
+            .sections
+            .iter()
+            .filter(|section| section.virtual_size != 0 || section.raw_size != 0)
+            .collect::<Vec<_>>();
+        sections.sort_unstable_by_key(|section| section.rva);
+        let mut ranges = vec![(0, pe.headers_size.min(pe.image_size))];
+        for (index, section) in sections.iter().enumerate() {
+            let end = sections
+                .get(index + 1)
+                .map_or(pe.image_size, |next| next.rva.min(pe.image_size));
+            let length = section
+                .virtual_size
+                .max(section.raw_size)
+                .min(end.saturating_sub(section.rva));
+            if length != 0 {
+                ranges.push((section.rva, length));
+            }
+        }
+        let clr = pe
+            .optional
+            .checked_add(96 + 14 * 8)
+            .context("CLR directory offset overflow")?;
+        let header = take(pe.data, 0, pe.headers_size as usize)?;
+        let mut fixed_header = HashMap::default();
+        // Do not specialize section counts, OEP, SizeOfImage or the new IAT.
+        for (offset, length) in [
+            (0, 2),
+            (0x3c, 4),
+            (pe.nt, 4),
+            (
+                pe.nt.checked_add(4).context("PE machine offset overflow")?,
+                2,
+            ),
+            (pe.optional, 2),
+            (
+                pe.optional
+                    .checked_add(92)
+                    .context("PE directory count offset overflow")?,
+                4,
+            ),
+            (clr, 8),
+        ] {
+            let bytes = take(header, offset, length);
+            if offset == clr
+                && bytes
+                    .as_ref()
+                    .map_or(true, |data| data.iter().any(|&byte| byte != 0))
+            {
+                continue;
+            }
+            for (index, &byte) in bytes
+                .context("fixed PE header field is outside headers")?
+                .iter()
+                .enumerate()
+            {
+                fixed_header.insert(u32::try_from(offset + index)?, byte);
+            }
+        }
+        Ok(Self {
+            base: pe.image_base.try_into()?,
+            ranges,
+            fixed_header,
+        })
+    }
+
+    fn contains(&self, rva: u32, size: u32) -> bool {
+        size != 0
+            && self.ranges.iter().any(|&(start, length)| {
+                rva.checked_sub(start)
+                    .and_then(|offset| length.checked_sub(offset))
+                    .is_some_and(|remaining| size <= remaining)
+            })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Store {
@@ -48,8 +134,7 @@ pub(crate) struct StateExpressions {
     pub guest_values: HashMap<(u32, u32), Value>,
     pub image_signature: u16,
     pub initializer_words: HashMap<u32, Id>,
-    pub image_base: u32,
-    pub fixed_header: Arc<HashMap<u32, u8>>,
+    pub host: Option<Arc<HostImage>>,
 }
 
 impl StateExpressions {
@@ -96,8 +181,7 @@ impl StateExpressions {
             guest_values: HashMap::default(),
             image_signature: 0,
             initializer_words: HashMap::default(),
-            image_base: 0,
-            fixed_header: Arc::default(),
+            host: None,
         }
     }
 
@@ -195,6 +279,35 @@ impl StateExpressions {
         Ok(x86::address(&self.cpu, i)?.get())
     }
 
+    fn host_pointer(&self, expressions: &mut Expressions, pointer: Id, size: u32) -> Id {
+        if expressions.guest_pointer(pointer) {
+            return pointer;
+        }
+        // Numeric register facts alone do not prove address provenance. Keep
+        // private addresses and unresolved expressions in the VM address space.
+        if let Some(host) = &self.host
+            && let Some(address) = expressions.value(pointer)
+            && !expressions.private_address(address)
+            && let Some(rva) = address.checked_sub(host.base)
+            && host.contains(rva, size)
+        {
+            let base = expressions.intern(Expr::ImageBase);
+            let offset = expressions.constant(rva);
+            return expressions.binary(M::Add, base, offset, 32);
+        }
+        pointer
+    }
+
+    fn memory_pointer(&self, expressions: &mut Expressions, i: &Instruction) -> Result<Id> {
+        let pointer = self.address(expressions, i)?;
+        // FS/GS offsets belong to a segment-relative address space.
+        Ok(if matches!(i.memory_segment(), R::FS | R::GS) {
+            pointer
+        } else {
+            self.host_pointer(expressions, pointer, i.memory_size().size() as u32)
+        })
+    }
+
     pub fn read(
         &self,
         expressions: &mut Expressions,
@@ -203,10 +316,11 @@ impl StateExpressions {
         size: u32,
         pointer: Id,
     ) -> Result<Id> {
-        if let Some(value) = self.header_value(Some(address), size) {
-            return Ok(expressions.constant(value));
-        }
+        let pointer = self.host_pointer(expressions, pointer, size);
         if expressions.guest_pointer(pointer) {
+            if let Some(value) = self.header_value(Some(address), size) {
+                return Ok(expressions.constant(value));
+            }
             return Ok(self.guest_read(expressions, pointer, size, R::DS).0);
         }
         if let Some(&word) = self.words.get(&address) {
@@ -270,10 +384,11 @@ impl StateExpressions {
         if !matches!(size, 1 | 2 | 4) {
             return None;
         }
-        let offset = address?.checked_sub(self.image_base)?;
+        let host = self.host.as_ref()?;
+        let offset = address?.checked_sub(host.base)?;
         let mut value = 0u32;
         for byte in 0..size {
-            value |= u32::from(*self.fixed_header.get(&(offset + byte))?) << (byte * 8);
+            value |= u32::from(*host.fixed_header.get(&offset.checked_add(byte)?)?) << (byte * 8);
         }
         Some(value)
     }
@@ -357,13 +472,13 @@ impl StateExpressions {
         Ok(match i.op_kind(operand) {
             OpKind::Register => self.reg(expressions, i.op_register(operand))?,
             OpKind::Memory => {
-                let pointer = self.address(expressions, i)?;
-                if let Some(value) =
-                    self.header_value(self.numeric_address(i)?, i.memory_size().size() as u32)
-                {
-                    return Ok(expressions.constant(value));
-                }
+                let pointer = self.memory_pointer(expressions, i)?;
                 if expressions.guest_pointer(pointer) {
+                    if let Some(value) =
+                        self.header_value(self.numeric_address(i)?, i.memory_size().size() as u32)
+                    {
+                        return Ok(expressions.constant(value));
+                    }
                     self.guest_read(
                         expressions,
                         pointer,
@@ -403,7 +518,7 @@ impl StateExpressions {
         match i.op_kind(operand) {
             OpKind::Register => self.set_reg(expressions, i.op_register(operand), value),
             OpKind::Memory => {
-                let pointer = self.address(expressions, i)?;
+                let pointer = self.memory_pointer(expressions, i)?;
                 let size = i.memory_size().size() as u32;
                 if expressions.guest_pointer(pointer) {
                     let numeric = expressions
@@ -488,12 +603,8 @@ impl StateExpressions {
         let guest_address = if i.mnemonic() != M::Lea
             && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
         {
-            let address = self.address(expressions, i)?;
-            (expressions.guest_pointer(address)
-                || self
-                    .header_value(self.numeric_address(i)?, i.memory_size().size() as u32)
-                    .is_some())
-            .then_some(address)
+            let address = self.memory_pointer(expressions, i)?;
+            expressions.guest_pointer(address).then_some(address)
         } else {
             None
         };
@@ -895,3 +1006,7 @@ impl StateExpressions {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/devirt/x86/lift.rs"]
+mod tests;
