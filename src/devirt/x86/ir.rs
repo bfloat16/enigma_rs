@@ -54,6 +54,13 @@ impl Expressions {
     }
 
     pub fn intern(&mut self, expr: Expr) -> Id {
+        // GuestPointer marks provenance; repeating an existing guest identity
+        // changes neither the bit-vector value nor its address space.
+        if let Expr::GuestPointer(value) = expr
+            && self.guest_pointer(value)
+        {
+            return value;
+        }
         if let Some(&id) = self.index.get(&expr) {
             return id;
         }
@@ -719,3 +726,7 @@ pub(crate) fn condition_mask(op: Mnemonic) -> u32 {
         _ => u32::MAX,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/devirt/x86/ir.rs"]
+mod tests;

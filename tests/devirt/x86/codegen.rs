@@ -198,6 +198,170 @@ fn parallel_copies_and_loop_edges_keep_old_values() {
 }
 
 #[test]
+fn copy_aliases_remove_only_equivalent_private_conditions() {
+    use crate::devirt::x86::{graph::Graph, switch::Session};
+    for private_address in [false, true] {
+        for different in [false, true] {
+            let mut arena = Expressions::default();
+            let mut registers = inputs(&mut arena);
+            let source = arena.intern(Expr::Cell(18));
+            let copied = arena.intern(Expr::Cell(19));
+            let temporary = arena.intern(Expr::Cell(20));
+            let value = arena.intern(Expr::Load(registers[7], 32, R::DS, 0));
+            let flags = if private_address {
+                let pointer = arena.intern(Expr::PrivateAddress(0x20000400));
+                let twelve = arena.constant(12);
+                let zero = arena.constant(0);
+                arena.intern(Expr::Flags(M::Add, pointer, twelve, zero, 32))
+            } else {
+                arena.input(0x80000434)
+            };
+            let mut entry = path(End::Next(1));
+            entry.assignments.push((18, value));
+            let marked = arena.intern(Expr::GuestPointer(source));
+            let mut direct = path(End::Next(4));
+            direct.assignments.push((19, marked));
+            direct.conditions.push(Predicate {
+                flags,
+                op: M::Jb,
+                taken: true,
+                epoch: 0,
+            });
+            let mut indirect = path(End::Next(2));
+            indirect.conditions.push(Predicate {
+                flags,
+                op: M::Jb,
+                taken: false,
+                epoch: 0,
+            });
+            let mut save = path(End::Next(3));
+            save.assignments
+                .push((20, if different { registers[1] } else { source }));
+            let marked = arena.intern(Expr::GuestPointer(temporary));
+            let marked = arena.intern(Expr::GuestPointer(marked));
+            let mut restore = path(End::Next(4));
+            restore.assignments.push((19, marked));
+            registers[0] = copied;
+            let end = returning(&mut arena, registers);
+            let mut graph = Graph {
+                session: Session::synthetic(arena),
+                blocks: vec![
+                    Block { paths: vec![entry] },
+                    Block {
+                        paths: vec![direct, indirect],
+                    },
+                    Block { paths: vec![save] },
+                    Block {
+                        paths: vec![restore],
+                    },
+                    Block {
+                        paths: vec![path(end)],
+                    },
+                ],
+                slots: 24,
+                start: Start::Function(0x1000),
+            };
+            crate::devirt::x86::optimize::run(&mut graph).unwrap();
+            let program = emit(&[Function::from(&graph)], BASE, RVA);
+            if different {
+                assert!(program.is_err());
+                assert!(
+                    graph
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.paths)
+                        .any(|p| !p.conditions.is_empty())
+                );
+            } else {
+                assert!(
+                    graph
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.paths)
+                        .all(|p| p.conditions.is_empty())
+                );
+                let program = program.unwrap();
+                for value in [0, 0x12345678, u32::MAX] {
+                    let result = execute(
+                        &program,
+                        0,
+                        [1, 2, 3, 4, 0, 5, 6, 0x21000000],
+                        0x202,
+                        &[(0x21000000, value)],
+                        &[],
+                    );
+                    assert_eq!(result.registers[0].get(), Some(value));
+                    assert_eq!(result.flags.get(), Some(0x202));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn copy_aliases_preserve_snapshots_when_sources_are_overwritten_or_swapped() {
+    use crate::devirt::x86::{graph::Graph, switch::Session};
+    for parallel in [false, true] {
+        let mut arena = Expressions::default();
+        let mut registers = inputs(&mut arena);
+        let source = arena.intern(Expr::Cell(18));
+        let copied = arena.intern(Expr::Cell(19));
+        let other = arena.intern(Expr::Cell(20));
+        let value = arena.intern(Expr::Load(registers[7], 32, R::DS, 0));
+        let four = arena.constant(4);
+        let address = arena.binary(M::Add, registers[7], four, 32);
+        let next = arena.intern(Expr::Load(address, 32, R::DS, 0));
+        let mut entry = path(End::Next(1));
+        entry.assignments = vec![(18, value), (20, next)];
+        let mut save = path(End::Next(2));
+        save.assignments.push((19, source));
+        let mut overwrite = path(End::Next(3));
+        overwrite.assignments.push((18, other));
+        if parallel {
+            overwrite.assignments.push((20, source));
+        }
+        registers[0] = copied;
+        registers[1] = source;
+        registers[2] = other;
+        let end = returning(&mut arena, registers);
+        let mut graph = Graph {
+            session: Session::synthetic(arena),
+            blocks: vec![
+                Block { paths: vec![entry] },
+                Block { paths: vec![save] },
+                Block {
+                    paths: vec![overwrite],
+                },
+                Block {
+                    paths: vec![path(end)],
+                },
+            ],
+            slots: 24,
+            start: Start::Function(0x1000),
+        };
+        crate::devirt::x86::optimize::run(&mut graph).unwrap();
+        let program = emit(&[Function::from(&graph)], BASE, RVA).unwrap();
+        for (before, after) in [(1, 2), (u32::MAX, 0), (0x12345678, 0xfedcba98)] {
+            let result = execute(
+                &program,
+                0,
+                [1, 2, 3, 4, 0, 5, 6, 0x21000000],
+                0x202,
+                &[(0x21000000, before), (0x21000004, after)],
+                &[],
+            );
+            assert_eq!(result.registers[0].get(), Some(before));
+            assert_eq!(result.registers[1].get(), Some(after));
+            assert_eq!(
+                result.registers[2].get(),
+                Some(if parallel { before } else { after })
+            );
+            assert_eq!(result.flags.get(), Some(0x202));
+        }
+    }
+}
+
+#[test]
 fn memory_epochs_preserve_load_before_store_and_load_after_store() {
     let mut a = Expressions::default();
     let mut regs = inputs(&mut a);

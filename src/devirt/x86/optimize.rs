@@ -1,11 +1,11 @@
-//! Propagate immutable values and executable edges before native lowering.
+//! Propagate available values and executable edges before native lowering.
 use super::{
     graph::{End, Graph, Path},
     ir::{Expr, Expressions, Id},
 };
 use anyhow::{Result, ensure};
 use iced_x86::Mnemonic as M;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 type Facts = HashMap<u32, Id>;
 
 fn rewrite(arena: &mut Expressions, id: Id, facts: &Facts, cache: &mut HashMap<Id, Id>) -> Id {
@@ -51,20 +51,28 @@ fn rewrite(arena: &mut Expressions, id: Id, facts: &Facts, cache: &mut HashMap<I
     cache.insert(id, value);
     value
 }
-fn immutable(arena: &Expressions, id: Id, cache: &mut HashMap<Id, bool>) -> bool {
+fn available(
+    arena: &Expressions,
+    id: Id,
+    written: &HashSet<u32>,
+    cache: &mut HashMap<Id, bool>,
+) -> bool {
     if let Some(&value) = cache.get(&id) {
         return value;
     }
     let value = match *arena.node(id) {
-        Expr::Cell(_) | Expr::Load(..) => false,
+        Expr::Cell(slot) => !written.contains(&slot),
+        Expr::Load(..) => false,
         Expr::GuestPointer(a) | Expr::Extract(a, _, _) | Expr::Unary(_, a, _) => {
-            immutable(arena, a, cache)
+            available(arena, a, written, cache)
         }
         Expr::Insert(a, b, _, _) | Expr::Binary(_, a, b, _) => {
-            immutable(arena, a, cache) && immutable(arena, b, cache)
+            available(arena, a, written, cache) && available(arena, b, written, cache)
         }
         Expr::Flags(_, a, b, c, _) => {
-            immutable(arena, a, cache) && immutable(arena, b, cache) && immutable(arena, c, cache)
+            available(arena, a, written, cache)
+                && available(arena, b, written, cache)
+                && available(arena, c, written, cache)
         }
         _ => true,
     };
@@ -112,8 +120,13 @@ fn rewrite_path(arena: &mut Expressions, original: &Path, facts: &Facts) -> Opti
     let mut outgoing = facts.clone();
     let mut memo = HashMap::new();
     // Every RHS sees the same incoming state; register copies are parallel.
+    // A copied cell remains available only until its source is overwritten.
+    let written = path.assignments.iter().map(|p| p.0).collect::<HashSet<_>>();
+    outgoing.retain(|slot, value| {
+        !written.contains(slot) && available(arena, *value, &written, &mut memo)
+    });
     for &(slot, value) in &path.assignments {
-        if immutable(arena, value, &mut memo) {
+        if available(arena, value, &written, &mut memo) {
             outgoing.insert(slot, value);
         } else {
             outgoing.remove(&slot);
