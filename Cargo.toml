@@ -45,6 +45,22 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 
+[profile.dev]
+incremental = false
+debug = 0
+
+[profile.dev.build-override]
+debug = false
+
 [profile.release]
-lto = "thin"
-codegen-units = 1
+debug = 0
+
+[profile.release.build-override]
+debug = false
+
+[profile.test]
+incremental = false
+debug = 0
+
+[profile.bench]
+debug = 0
